@@ -69,6 +69,8 @@ func EscapeMarkers(s string) string {
 	repl := []struct{ from, to string }{
 		{"*", "∗"}, // U+2217 ASTERISK OPERATOR
 		{"#", "＃"}, // U+FF03 FULLWIDTH NUMBER SIGN
+		{"@", "＠"},
+		{"`", "｀"},
 		{"'", "’"}, // U+2019 RIGHT SINGLE QUOTATION MARK
 		{"{", "｛"}, // U+FF5B FULLWIDTH LEFT CURLY BRACKET
 		{"}", "｝"}, // U+FF5D FULLWIDTH RIGHT CURLY BRACKET

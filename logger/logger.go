@@ -26,10 +26,14 @@ func NewVT100Writer(w io.Writer) VT100Writer {
 
 func (vt VT100Writer) Write(p []byte) (n int, err error) {
 	s := vt100.ColorizeVT100(string(p))
-	if n, err := vt.w.Write([]byte(s)); err != nil {
-		return n, err
+	n, err = io.WriteString(vt.w, s)
+	if n == len(s) {
+		return len(p), err
 	}
-	return len(p), nil
+	if err == nil {
+		err = io.ErrShortWrite
+	}
+	return 0, err
 }
 
 type VT100DummyWriter struct {
@@ -42,10 +46,14 @@ func NewVT100DummyWriter(w io.Writer) VT100DummyWriter {
 
 func (vt VT100DummyWriter) Write(p []byte) (n int, err error) {
 	s := vt100.StripMarkers(string(p))
-	if n, err := vt.w.Write([]byte(s)); err != nil {
-		return n, err
+	n, err = io.WriteString(vt.w, s)
+	if n == len(s) {
+		return len(p), err
 	}
-	return len(p), nil
+	if err == nil {
+		err = io.ErrShortWrite
+	}
+	return 0, err
 }
 
 func NewLogger() *os.File {

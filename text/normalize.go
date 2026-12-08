@@ -88,15 +88,15 @@ func StripAccents(s string) string {
 	}
 	decomp := norm.NFD.String(s)
 
-	var b strings.Builder
-	b.Grow(len(decomp))
+	sb := strings.Builder{}
+	sb.Grow(len(decomp))
 	for _, r := range decomp {
 		if unicode.Is(unicode.Mn, r) {
 			continue
 		}
-		b.WriteRune(r)
+		sb.WriteRune(r)
 	}
-	return norm.NFC.String(b.String())
+	return norm.NFC.String(sb.String())
 }
 
 func NormalizeString(s string) string {

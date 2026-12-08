@@ -73,11 +73,11 @@ func ZlibUnpack(buf []byte) ([]byte, error) {
 }
 
 func ZstdPack(buf []byte) ([]byte, error) {
-	// Unless SingleSegment is set, framessizes < 256 are nto stored.
 	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBestCompression), zstd.WithSingleSegment(len(buf) < 256))
 	if err != nil {
 		return nil, err
 	}
+	defer enc.Close()
 	return enc.EncodeAll(buf, nil), nil
 }
 
@@ -86,5 +86,6 @@ func ZstdUnpack(buf []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer dec.Close()
 	return dec.DecodeAll(buf, nil)
 }

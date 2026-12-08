@@ -63,8 +63,8 @@ func StringAfterPrefix(s string, prefix string) string {
 		return s
 	}
 
-	if i := strings.Index(s, prefix); i >= 0 {
-		return s[i+len(prefix):]
+	if _, after, ok := strings.Cut(s, prefix); ok {
+		return after
 	}
 	return ""
 }
@@ -80,10 +80,7 @@ func StringBeforeSuffix(s string, suffix string) string {
 	return ""
 }
 
-func TextContainsFullSubstring(text string, substr string) bool {
-	words := strings.Fields(text)
-	substr_words := strings.Fields(substr)
-
+func containsFullSubstring(words []string, substr_words []string) bool {
 	if len(substr_words) > len(words) {
 		return false
 	}
@@ -103,16 +100,21 @@ func TextContainsFullSubstring(text string, substr string) bool {
 	return false
 }
 
+func TextContainsFullSubstring(text string, substr string) bool {
+	return containsFullSubstring(strings.Fields(text), strings.Fields(substr))
+}
+
 func ScanToEol(s string) string {
-	if idx := strings.Index(s, "\n"); idx >= 0 {
-		return s[:idx]
+	if before, _, ok := strings.Cut(s, "\n"); ok {
+		return before
 	}
 	return s
 }
 
 func TextContainsAnyFullSubstring(text string, substr []string) bool {
+	words := strings.Fields(text)
 	for _, w := range substr {
-		if TextContainsFullSubstring(text, w) {
+		if containsFullSubstring(words, strings.Fields(w)) {
 			return true
 		}
 	}
@@ -149,17 +151,13 @@ func AddedWords(a, b string) []string {
 }
 
 func MaxCommonString(a, b string) string {
-	l := min(len([]rune(a)), len([]rune(b)))
-
-	var dst string
-	for i := 0; i < l; i++ {
-		if []rune(a)[i] == []rune(b)[i] {
-			dst += string([]rune(a)[i])
-			continue
-		}
-		break
+	ar, br := []rune(a), []rune(b)
+	l := min(len(ar), len(br))
+	i := 0
+	for i < l && ar[i] == br[i] {
+		i++
 	}
-	return strings.TrimSpace(dst)
+	return strings.TrimSpace(string(ar[:i]))
 }
 
 var multispace *regexp.Regexp = regexp.MustCompile(`\s+`)

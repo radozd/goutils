@@ -12,9 +12,10 @@ import (
 )
 
 type TarCache struct {
-	Name string
-	file *os.File
-	lock sync.Mutex
+	Name         string
+	file         *os.File
+	lock         sync.Mutex
+	appendOffset int64
 }
 
 func NewTarCache(fname string) *TarCache {
@@ -37,6 +38,7 @@ func (c *TarCache) Open() error {
 		return err
 	}
 	c.file = f
+	c.appendOffset = -1
 	return nil
 }
 
@@ -44,45 +46,47 @@ func (c *TarCache) Close() error {
 	return c.file.Close()
 }
 
-func bufEmpty(buf []byte) bool {
-	for _, v := range buf {
-		if v != 0 {
-			return false
+func (c *TarCache) seekToAppend() error {
+	if c.appendOffset < 0 {
+		if _, err := c.file.Seek(0, io.SeekStart); err != nil {
+			return err
 		}
+
+		tr := tar.NewReader(c.file)
+		var offset int64
+		for {
+			hdr, err := tr.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			pos, err := c.file.Seek(0, io.SeekCurrent)
+			if err != nil {
+				return err
+			}
+			// TarCache writes regular files, padded to 512-byte blocks.
+			offset = (pos + hdr.Size + 511) &^ 511
+		}
+		c.appendOffset = offset
 	}
-	return true
+	_, err := c.file.Seek(c.appendOffset, io.SeekStart)
+	return err
 }
 
-// We might have zero, one or two end blocks.
-// The standard is two, but we should try to handle other cases.
-func (c *TarCache) seekToAppend() error {
-	fi, err := c.file.Stat()
+func (c *TarCache) finishAppend(tw *tar.Writer) error {
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	pos, err := c.file.Seek(0, io.SeekCurrent)
 	if err != nil {
 		return err
 	}
-	if fi.Size() < 1024 {
-		return nil
-	}
-
-	buf := make([]byte, 512)
-
-	if _, err = c.file.Seek(-1024, io.SeekEnd); err != nil {
+	if err := c.file.Truncate(pos); err != nil {
 		return err
 	}
-	if num, err := c.file.Read(buf); num != 512 || err != nil {
-		return err
-	}
-	if bufEmpty(buf) {
-		c.file.Seek(-1024, io.SeekEnd)
-		return nil
-	}
-
-	if num, err := c.file.Read(buf); num != 512 || err != nil {
-		return err
-	}
-	if bufEmpty(buf) {
-		c.file.Seek(-512, io.SeekEnd)
-	}
+	c.appendOffset = pos - 1024
 	return nil
 }
 
@@ -100,12 +104,14 @@ func (c *TarCache) PutFile(path string) error {
 	if stat, err = file.Stat(); err != nil {
 		return err
 	}
+	if !stat.Mode().IsRegular() {
+		return &os.PathError{Op: "PutFile", Path: path, Err: os.ErrInvalid}
+	}
 
 	if err = c.seekToAppend(); err != nil {
 		return err
 	}
 
-	// add file
 	tw := tar.NewWriter(c.file)
 
 	header := &tar.Header{
@@ -121,7 +127,7 @@ func (c *TarCache) PutFile(path string) error {
 	if _, err := io.Copy(tw, file); err != nil {
 		return err
 	}
-	return tw.Close()
+	return c.finishAppend(tw)
 }
 
 func (c *TarCache) PutBytes(path string, data []byte) error {
@@ -129,10 +135,9 @@ func (c *TarCache) PutBytes(path string, data []byte) error {
 	defer c.lock.Unlock()
 
 	if err := c.seekToAppend(); err != nil {
-		return nil
+		return err
 	}
 
-	// add file
 	tw := tar.NewWriter(c.file)
 
 	header := &tar.Header{
@@ -148,7 +153,7 @@ func (c *TarCache) PutBytes(path string, data []byte) error {
 	if _, err := tw.Write(data); err != nil {
 		return err
 	}
-	return tw.Close()
+	return c.finishAppend(tw)
 }
 
 func (c *TarCache) GetBytes(path string, first bool) ([]byte, error) {
@@ -171,7 +176,10 @@ func (c *TarCache) GetBytes(path string, first bool) ([]byte, error) {
 		}
 
 		if hdr.Name == path {
-			buf, _ = io.ReadAll(tr)
+			buf, err = io.ReadAll(tr)
+			if err != nil {
+				return nil, err
+			}
 			if first {
 				break
 			}

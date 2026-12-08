@@ -1,6 +1,7 @@
 package www
 
 import (
+	"log"
 	"os/exec"
 	"runtime"
 )
@@ -21,7 +22,19 @@ func Browse(url string, browser string) error {
 		}
 	default: // "linux", "freebsd", "openbsd", "netbsd"
 		cmd = "xdg-open"
+		if browser != "" {
+			cmd = browser
+		}
 	}
 	args = append(args, url)
-	return exec.Command(cmd, args...).Start()
+	process := exec.Command(cmd, args...)
+	if err := process.Start(); err != nil {
+		return err
+	}
+	go func() {
+		if err := process.Wait(); err != nil {
+			log.Println("WWW: browser:", err)
+		}
+	}()
+	return nil
 }

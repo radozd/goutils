@@ -29,50 +29,52 @@ func (c *PermanentCache) Open() error {
 	log.Println("DB: using " + c.dbpath)
 
 	create := !files.Exists(c.dbpath)
-	var err error
-	if c.DB, err = sql.Open("sqlite", c.dbpath); err != nil {
+	db, err := sql.Open("sqlite", c.dbpath)
+	if err != nil {
 		return err
 	}
-
+	if err = db.Ping(); err != nil {
+		db.Close()
+		return err
+	}
 	if create {
-		c.DB.Exec("PRAGMA journal_mode=WAL;")
-
-		if _, err := c.Exec(
-			`CREATE TABLE IF NOT EXISTS cache (
-				key     VARCHAR (255) NOT NULL PRIMARY KEY,
-				created DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
-				comment VARCHAR (255) NOT NULL,
-				kind    VARCHAR (32) NOT NULL,
-				value   BLOB
-			);`); err != nil {
+		if _, err = db.Exec("PRAGMA journal_mode=WAL;"); err != nil {
+			db.Close()
 			return err
 		}
 	}
+	if _, err = db.Exec(`CREATE TABLE IF NOT EXISTS cache (
+    		key     VARCHAR (255) NOT NULL PRIMARY KEY,
+			created DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
+			comment VARCHAR (255) NOT NULL,
+			kind    VARCHAR (32) NOT NULL,
+			value   BLOB
+		);`); err != nil {
+		db.Close()
+		return err
+	}
+	c.DB = db
 	return nil
 }
 
-func (c *PermanentCache) Close() {
-	c.DB.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
-	c.DB.Close()
+func (c *PermanentCache) Close() error {
+	_, err := c.DB.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
+	return errors.Join(err, c.DB.Close())
 }
 
-func (c *PermanentCache) Vacuum() {
+func (c *PermanentCache) Vacuum() error {
 	log.Println("DB: vacuum " + c.dbpath)
-	c.Exec("VACUUM;")
+	_, err := c.Exec("VACUUM;")
+	return err
 }
 
 func (c *PermanentCache) Contains(key string) (bool, error) {
 	c.lock.RLock()
 	defer c.lock.RUnlock()
 
-	rows, err := c.DB.Query("SELECT kind, value FROM cache WHERE key=? AND value IS NOT NULL", key)
-	if err != nil {
-		return false, err
-	}
-	contains := rows.Next()
-	rows.Close()
-
-	return contains, nil
+	var contains bool
+	err := c.DB.QueryRow("SELECT EXISTS(SELECT 1 FROM cache WHERE key=? AND value IS NOT NULL)", key).Scan(&contains)
+	return contains, err
 }
 
 func (c *PermanentCache) Remove(key string) (bool, error) {
@@ -121,45 +123,34 @@ func (c *PermanentCache) Get(key string) ([]byte, error) {
 	c.lock.RLock()
 	defer c.lock.RUnlock()
 
-	rows, err := c.DB.Query("SELECT kind, value FROM cache WHERE key=?", key)
+	var kind string
+	var value []byte
+	err := c.DB.QueryRow("SELECT kind, value FROM cache WHERE key=?", key).Scan(&kind, &value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	if rows.Next() {
-		var kind string
-		var value []byte
-		if err = rows.Scan(&kind, &value); err != nil {
-			return nil, err
-		}
-		switch kind {
-		case "zlib":
-			return ZlibUnpack(value)
-		case "zstd":
-			return ZstdUnpack(value)
-		case "":
-			return value, nil
-		default:
-			return nil, errors.New("unknown compression type")
-		}
+	switch kind {
+	case "zlib":
+		return ZlibUnpack(value)
+	case "zstd":
+		return ZstdUnpack(value)
+	case "":
+		return value, nil
+	default:
+		return nil, errors.New("unknown compression type")
 	}
-	return nil, nil
 }
 
 func (c *PermanentCache) GetComment(key string) (string, error) {
 	c.lock.RLock()
 	defer c.lock.RUnlock()
-
 	var comment string
-	rows, err := c.DB.Query("SELECT comment FROM cache WHERE key=?", key)
-	if err != nil {
-		return "", err
-	}
-	defer rows.Close()
-
-	if rows.Next() {
-		err = rows.Scan(&comment)
+	err := c.DB.QueryRow("SELECT comment FROM cache WHERE key=?", key).Scan(&comment)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
 	}
 	return comment, err
 }
@@ -176,7 +167,11 @@ func (c *PermanentCache) PutFile(path string, baseNameAsKey bool, compress bool)
 	} else {
 		key = path
 	}
-	return c.Put(key, "", buf, "zstd")
+	kind := ""
+	if compress {
+		kind = "zstd"
+	}
+	return c.Put(key, "", buf, kind)
 }
 
 func (c *PermanentCache) ListKeys() ([]string, error) {
@@ -196,6 +191,9 @@ func (c *PermanentCache) ListKeys() ([]string, error) {
 			return nil, err
 		}
 		keys = append(keys, key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return keys, nil
 }
@@ -229,6 +227,9 @@ func (c *PermanentCache) MemCache() (map[string][]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return cache, nil
 }

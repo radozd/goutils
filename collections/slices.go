@@ -14,5 +14,15 @@ func Uniqualize[T comparable](input []T) []T {
 }
 
 func MergeSlices[T comparable](slice1 []T, slice2 []T) []T {
-	return Uniqualize(append(slice1, slice2...))
+	seen := make(map[T]bool, len(slice1)+len(slice2))
+	res := make([]T, 0, len(slice1)+len(slice2))
+	for _, slice := range [][]T{slice1, slice2} {
+		for _, val := range slice {
+			if !seen[val] {
+				seen[val] = true
+				res = append(res, val)
+			}
+		}
+	}
+	return res
 }

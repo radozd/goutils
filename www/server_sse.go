@@ -3,6 +3,7 @@ package www
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -12,16 +13,19 @@ import (
 )
 
 type SseClient struct {
-	ch         chan string
+	ch         chan *SseMessage
 	remoteAddr string
 	id         uint64
 
+	mu              sync.Mutex
 	lastMessageId   uint64
 	lastMessageSent time.Time
 	overflow        bool
 }
 
 func (c *SseClient) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return fmt.Sprintf("id=%d, ip=%s, lastMessageId=%d, lastMessageSent=%s, chan=%d, overflow=%v",
 		c.id, c.remoteAddr, c.lastMessageId, c.lastMessageSent.Format(time.RFC3339), len(c.ch), c.overflow)
 }
@@ -42,9 +46,9 @@ func (m *SseMessage) String() string {
 	if len(m.event) > 0 {
 		fmt.Fprintf(&buffer, "event: %s\n", m.event)
 	}
-	if len(m.data) > 0 {
-		fmt.Fprintf(&buffer, "data: %s\n", strings.Replace(m.data, "\n", "\ndata: ", -1))
-	}
+	data := strings.ReplaceAll(m.data, "\r\n", "\n")
+	data = strings.ReplaceAll(data, "\r", "\n")
+	fmt.Fprintf(&buffer, "data: %s\n", strings.ReplaceAll(data, "\n", "\ndata: "))
 	if m.id > 0 {
 		fmt.Fprintf(&buffer, "id: %d\n", m.id)
 	}
@@ -54,9 +58,11 @@ func (m *SseMessage) String() string {
 }
 
 type SseBroker struct {
-	addClient chan *SseClient
-	delClient chan *SseClient
-	messages  chan string
+	messages   chan string
+	done       chan struct{}
+	threadDone chan struct{}
+	threadOnce sync.Once
+	stopped    bool
 
 	mu            sync.Mutex
 	clients       map[uint64]*SseClient
@@ -70,114 +76,169 @@ func (b *SseBroker) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	var str strings.Builder
-	str.WriteString(fmt.Sprintf("SSE: clients=%d, nextId=%d\n", len(b.clients), b.nextMessageId))
+	sb := strings.Builder{}
+	fmt.Fprintf(&sb, "SSE: clients=%d, nextId=%d\n", len(b.clients), b.nextMessageId)
 	for _, cli := range b.clients {
-		str.WriteString("  " + cli.String() + "\n")
+		fmt.Fprintf(&sb, "  %s\n", cli.String())
 	}
-	return str.String()
+	return sb.String()
 }
 
-func StartSseBroker(debugLog bool) *SseBroker {
-	b := SseBroker{
-		clients:   make(map[uint64]*SseClient),
-		addClient: make(chan *SseClient),
-		delClient: make(chan *SseClient),
-		messages:  make(chan string),
-		debugLog:  debugLog,
-	}
-
-	go b.SseThread()
-
-	return &b
-}
-
-func (b *SseBroker) Stop() {
-	for _, cli := range b.clients {
-		b.delClient <- cli
-	}
-}
-
-func (b *SseBroker) MakeMessage(str string) *SseMessage {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
+func (b *SseBroker) makeMessage(str string) *SseMessage {
 	b.nextMessageId++
-	msg := &SseMessage{
-		id:    b.nextMessageId,
-		data:  str,
-		event: "",
-		retry: 1000,
-	}
+	msg := &SseMessage{id: b.nextMessageId, data: str, event: "", retry: 1000}
 	if b.debugLog {
 		log.Print("SSE: " + msg.String())
 	}
 	return msg
 }
 
-// SendMessage broadcast simple string
-func (b *SseBroker) SendMessage(msg string) {
-	b.messages <- msg
+func (b *SseBroker) SseThread() {
+	if b.done == nil {
+		return
+	}
+	b.threadOnce.Do(func() {
+		defer close(b.threadDone)
+		for {
+			select {
+			case <-b.done:
+				return
+			case str := <-b.messages:
+				b.mu.Lock()
+				if b.stopped {
+					b.mu.Unlock()
+					return
+				}
+				if b.debugLog {
+					log.Println("SSE: new broadcast message")
+				}
+				msg := b.makeMessage(str)
+				for _, cli := range b.clients {
+					select {
+					case cli.ch <- msg:
+					default:
+						cli.mu.Lock()
+						cli.overflow = true
+						cli.mu.Unlock()
+						log.Println("SSE: channel overflow", cli.String())
+					}
+				}
+				b.mu.Unlock()
+			}
+		}
+	})
 }
 
-func (b *SseBroker) SendMap(msg map[string]interface{}) {
-	buffer, _ := json.Marshal(msg)
-	b.messages <- string(buffer)
+func StartSseBroker(debugLog bool) *SseBroker {
+	b := &SseBroker{
+		clients:    make(map[uint64]*SseClient),
+		messages:   make(chan string),
+		done:       make(chan struct{}),
+		threadDone: make(chan struct{}),
+		debugLog:   debugLog,
+	}
+	go b.SseThread()
+	return b
+}
+
+func (b *SseBroker) Stop() {
+	b.mu.Lock()
+	if !b.stopped {
+		b.stopped = true
+		if b.done != nil {
+			close(b.done)
+		}
+		for id, cli := range b.clients {
+			delete(b.clients, id)
+			close(cli.ch)
+		}
+	}
+	b.mu.Unlock()
+
+	if b.threadDone != nil {
+		<-b.threadDone
+	}
+}
+
+func (b *SseBroker) MakeMessage(str string) *SseMessage {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.makeMessage(str)
+}
+
+// SendMessage broadcast simple string
+func (b *SseBroker) SendMessage(msg string) {
+	if b.done == nil {
+		return
+	}
+	select {
+	case <-b.done:
+	case b.messages <- msg:
+	}
+}
+
+func (b *SseBroker) SendMap(msg map[string]interface{}) error {
+	buffer, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	b.SendMessage(string(buffer))
+	return nil
 }
 
 func (b *SseBroker) ClientCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	return len(b.clients)
+}
+
+func (b *SseBroker) addClient(cli *SseClient) bool {
+	if b.stopped || b.done == nil || cli == nil || cli.ch == nil {
+		return false
+	}
+
+	cli.mu.Lock()
+	if cli.id != 0 {
+		cli.mu.Unlock()
+		return false
+	}
+	b.nextClientId++
+	cli.id = b.nextClientId
+	b.clients[cli.id] = cli
+	cli.mu.Unlock()
+
+	if b.debugLog {
+		log.Println("SSE: connect", cli.String())
+	}
+	return true
 }
 
 func (b *SseBroker) AddClient(cli *SseClient) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-
-	b.nextClientId++
-	cli.id = b.nextClientId
-	if b.debugLog {
-		log.Println("SSE: connect", cli.String())
-	}
-	b.clients[cli.id] = cli
+	b.addClient(cli)
 }
 
 func (b *SseBroker) DelClient(cli *SseClient) {
+	if cli == nil {
+		return
+	}
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	cli.mu.Lock()
+	id := cli.id
+	cli.mu.Unlock()
+
+	if b.clients[id] != cli {
+		return
+	}
 	if b.debugLog {
 		log.Println("SSE: disconnect", cli.String())
 	}
-	delete(b.clients, cli.id)
+	delete(b.clients, id)
 	close(cli.ch)
-}
-
-// SseThread handles the addition & removal of clients, as well as the broadcasting
-// of messages out to clients that are currently attached
-func (b *SseBroker) SseThread() {
-	for {
-		select {
-		case cli := <-b.addClient:
-			b.AddClient(cli)
-
-		case cli := <-b.delClient:
-			b.DelClient(cli)
-
-		case msg := <-b.messages:
-			if b.debugLog {
-				log.Println("SSE: new broadcast message")
-			}
-			for _, cli := range b.clients {
-				select {
-				case cli.ch <- msg:
-					cli.lastMessageId = b.nextMessageId
-				default:
-					cli.overflow = true
-					log.Println("SSE: channel overflow", cli.String())
-				}
-			}
-		}
-	}
 }
 
 func ReadUserIP(r *http.Request) string {
@@ -203,7 +264,7 @@ func (b *SseBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	f, ok := w.(http.Flusher)
+	_, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "SSE: Streaming unsupported!", http.StatusInternalServerError)
 		return
@@ -214,21 +275,62 @@ func (b *SseBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	cli := &SseClient{
+		ch:         make(chan *SseMessage, 10),
+		remoteAddr: ReadUserIP(r),
+	}
+	b.mu.Lock()
+	if !b.addClient(cli) {
+		b.mu.Unlock()
+		http.Error(w, "SSE broker stopped", http.StatusServiceUnavailable)
+		return
+	}
+	greeting := b.makeMessage("{}")
+	b.mu.Unlock()
+
+	defer b.DelClient(cli)
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("Transfer-Encoding", "chunked")
 
-	cli := &SseClient{
-		ch:         make(chan string, 10),
-		remoteAddr: ReadUserIP(r),
+	controller := http.NewResponseController(w)
+	write := func(data string) bool {
+		select {
+		case <-b.done:
+			return false
+		case <-r.Context().Done():
+			return false
+		default:
+		}
+		if err := controller.SetWriteDeadline(time.Now().Add(3 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return false
+		}
+		if _, err := fmt.Fprint(w, data); err != nil {
+			return false
+		}
+		if err := controller.Flush(); err != nil {
+			return false
+		}
+		if err := controller.SetWriteDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return false
+		}
+		return true
 	}
-	b.addClient <- cli
-
-	greetings, _ := json.Marshal(map[string]interface{}{})
-	fmt.Fprint(w, b.MakeMessage(string(greetings)).String())
-	f.Flush()
-	cli.lastMessageSent = time.Now()
+	send := func(msg *SseMessage) bool {
+		if !write(msg.String()) {
+			return false
+		}
+		cli.mu.Lock()
+		cli.lastMessageId = msg.id
+		cli.lastMessageSent = time.Now()
+		cli.mu.Unlock()
+		return true
+	}
+	if !send(greeting) {
+		return
+	}
 
 	keepalive := time.NewTicker(30 * time.Second)
 	defer keepalive.Stop()
@@ -236,29 +338,21 @@ func (b *SseBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	for {
 		select {
-		case str, open := <-cli.ch:
-			if !open { // Stop() сам делает delClient, явно вызывать не надо
-				if b.debugLog {
-					log.Print("SSE: SseBroker.ServeHTTP !open")
-				}
+		case <-b.done:
+			return
+		case <-ctx.Done():
+			return
+		case msg, open := <-cli.ch:
+			if !open || !send(msg) {
 				return
 			}
-			msg := b.MakeMessage(str)
-			fmt.Fprint(w, msg.String())
-			f.Flush()
-			cli.lastMessageSent = time.Now()
-
 		case <-keepalive.C:
-			fmt.Fprint(w, ":\n\n")
-			f.Flush()
-			cli.lastMessageSent = time.Now()
-
-		case <-ctx.Done(): // клиент отключился по своей инициативе
-			if b.debugLog {
-				log.Print("SSE: SseBroker.ServeHTTP ctx.Done")
+			if !write(":\n\n") {
+				return
 			}
-			b.delClient <- cli
-			return
+			cli.mu.Lock()
+			cli.lastMessageSent = time.Now()
+			cli.mu.Unlock()
 		}
 	}
 }
